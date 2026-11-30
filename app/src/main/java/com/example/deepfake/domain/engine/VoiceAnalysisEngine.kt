@@ -9,7 +9,6 @@ import com.example.deepfake.data.model.VoiceProfile
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log10
@@ -28,88 +27,86 @@ class VoiceAnalysisEngine {
         private const val NUM_MFCC = 13
         private const val EMBEDDING_DIM = 64
         private const val MEL_FILTERS = 20
+        const val ENVELOPE_BANDS = 32
     }
 
     /**
-     * Extracts PCM float samples from a Uri using ContentResolver stream.
+     * Decodes any audio URI (WAV, MP3, M4A, AAC, OGG, FLAC, etc.) into mono PCM float samples
+     * along with the decoded sample rate.
      */
-    fun extractPcmFromUri(context: Context, uri: Uri): FloatArray {
+    fun extractDecodedPcmFromUri(context: Context, uri: Uri): DecodedPcm? {
         return try {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                extractPcmFromStream(stream)
-            } ?: createSyntheticFallbackAudio()
+            AudioDecoder.decodeUri(context, uri)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to extract PCM from Uri: $uri", e)
-            createSyntheticFallbackAudio()
+            Log.w(TAG, "Failed to decode audio from Uri: $uri", e)
+            null
         }
     }
 
     /**
-     * Reads 16-bit PCM WAV or raw stream into float array in range [-1.0, 1.0].
+     * Extracts mono PCM float samples from a Uri.
+     */
+    fun extractPcmFromUri(context: Context, uri: Uri): FloatArray {
+        return extractDecodedPcmFromUri(context, uri)?.samples ?: FloatArray(0)
+    }
+
+    /**
+     * Reads 16-bit PCM WAV or raw stream into mono float array in range [-1.0, 1.0].
      */
     fun extractPcmFromStream(stream: InputStream): FloatArray {
         val bytes = stream.readBytes()
         if (bytes.size < 44) return createSyntheticFallbackAudio()
 
-        // Check if WAV header is present (starts with RIFF...WAVE)
-        val dataOffset = if (String(bytes, 0, 4) == "RIFF" && String(bytes, 8, 4) == "WAVE") {
-            // Find "data" chunk
-            var offset = 12
-            var foundData = false
-            while (offset + 8 <= bytes.size) {
-                val chunkId = String(bytes, offset, 4)
-                val chunkSize = ByteBuffer.wrap(bytes, offset + 4, 4)
-                    .order(ByteOrder.LITTLE_ENDIAN).int
-                if (chunkId == "data") {
-                    offset += 8
-                    foundData = true
-                    break
-                }
-                offset += 8 + chunkSize
-            }
-            if (foundData) offset else 44
-        } else {
-            0
+        AudioDecoder.decodeWavStreamIfValid(bytes.inputStream())?.let {
+            return it.samples
         }
 
-        val pcmByteCount = bytes.size - dataOffset
-        if (pcmByteCount <= 1) return createSyntheticFallbackAudio()
-
-        val sampleCount = pcmByteCount / 2
+        val sampleCount = bytes.size / 2
+        if (sampleCount <= 0) return createSyntheticFallbackAudio()
         val floatSamples = FloatArray(sampleCount)
-        val buffer = ByteBuffer.wrap(bytes, dataOffset, pcmByteCount).order(ByteOrder.LITTLE_ENDIAN)
-
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until sampleCount) {
-            val shortVal = buffer.short
-            floatSamples[i] = shortVal / 32768.0f
+            floatSamples[i] = buffer.short / 32768.0f
         }
-
-        return if (floatSamples.isNotEmpty()) floatSamples else createSyntheticFallbackAudio()
+        return floatSamples
     }
 
     /**
      * Main analysis method: computes pitch, fundamental frequency, timbre features,
-     * and 64-dimensional spectrogram embedding calculations from PCM reference audio.
+     * voiced spectral envelope, and 64-dimensional spectrogram embedding from PCM reference audio.
      */
     fun analyzePcm(
         pcmSamples: FloatArray,
         sampleRate: Int = 44100,
-        referenceFileName: String? = null
+        referenceFileName: String? = null,
+        referenceAudioUri: String? = null
     ): VoiceAnalysisResult {
         val startTime = System.currentTimeMillis()
 
         val validSamples = if (pcmSamples.isEmpty()) createSyntheticFallbackAudio() else pcmSamples
-        val totalDurationMs = (validSamples.size * 1000L) / sampleRate
+        val safeSampleRate = sampleRate.coerceIn(8000, 192000)
+        val totalDurationMs = (validSamples.size * 1000L) / safeSampleRate
 
-        // 1. Pitch & Fundamental Frequency (F0) Analysis via Autocorrelation
-        val minLag = (sampleRate / MAX_PITCH_HZ).toInt().coerceAtLeast(1)
-        val maxLag = (sampleRate / MIN_PITCH_HZ).toInt().coerceAtMost(FRAME_SIZE - 1)
+        // Compute peak frame energy for silence/noise floor gating
+        var globalMaxRms = 0f
+        var idx = 0
+        while (idx < validSamples.size) {
+            val end = (idx + FRAME_SIZE).coerceAtMost(validSamples.size)
+            var sumSq = 0f
+            for (k in idx until end) {
+                sumSq += validSamples[k] * validSamples[k]
+            }
+            val rms = sqrt(sumSq / (end - idx).coerceAtLeast(1))
+            if (rms > globalMaxRms) globalMaxRms = rms
+            idx += HOP_SIZE
+        }
+        val voicedEnergyThreshold = (globalMaxRms * 0.08f).coerceAtLeast(0.004f)
+
+        val minLag = (safeSampleRate / MAX_PITCH_HZ).toInt().coerceAtLeast(2)
+        val maxLag = (safeSampleRate / MIN_PITCH_HZ).toInt().coerceAtMost(FRAME_SIZE / 2)
 
         val frameCount = ((validSamples.size - FRAME_SIZE) / HOP_SIZE).coerceAtLeast(1)
         val framePitches = mutableListOf<Float>()
-
-        // 2. Spectrogram and Timbre Data Collectors
-        val framePowerSpectra = ArrayList<FloatArray>(frameCount)
         var totalVoicedFrames = 0
 
         val frameCentroids = mutableListOf<Float>()
@@ -118,10 +115,12 @@ class VoiceAnalysisEngine {
         val frameMfccs = ArrayList<FloatArray>(frameCount)
 
         val embeddingAccumulator = FloatArray(EMBEDDING_DIM)
+        val envelopeAccumulator = FloatArray(ENVELOPE_BANDS)
+        var envelopeFrameCount = 0
 
-        // Mel Filterbank setup for MFCC & Embedding
-        val melFilterbankMfcc = createMelFilterbank(MEL_FILTERS, FRAME_SIZE / 2 + 1, sampleRate)
-        val melFilterbankEmbedding = createMelFilterbank(EMBEDDING_DIM, FRAME_SIZE / 2 + 1, sampleRate)
+        val melFilterbankMfcc = createMelFilterbank(MEL_FILTERS, FRAME_SIZE / 2 + 1, safeSampleRate)
+        val melFilterbankEmbedding = createMelFilterbank(EMBEDDING_DIM, FRAME_SIZE / 2 + 1, safeSampleRate)
+        val melFilterbankEnvelope = createMelFilterbank(ENVELOPE_BANDS, FRAME_SIZE / 2 + 1, safeSampleRate)
 
         for (frameIdx in 0 until frameCount) {
             val startSample = frameIdx * HOP_SIZE
@@ -130,65 +129,89 @@ class VoiceAnalysisEngine {
                 if (startSample + i < endSample) validSamples[startSample + i] else 0f
             }
 
-            // --- Pitch Estimation (Autocorrelation) ---
             var r0 = 0f
             for (i in 0 until FRAME_SIZE) {
                 r0 += frame[i] * frame[i]
             }
+            val frameRms = sqrt(r0 / FRAME_SIZE)
+            val isActiveFrame = frameRms >= voicedEnergyThreshold && r0 > 1e-4f
 
-            if (r0 > 1e-4f) { // Voiced/Non-silent frame threshold
-                var bestLag = -1
+            var isVoicedFrame = false
+            if (isActiveFrame && maxLag > minLag) {
+                val acf = FloatArray(maxLag + 1)
                 var maxR = 0f
-
                 for (lag in minLag..maxLag) {
                     var rLag = 0f
+                    var normA = 0f
+                    var normB = 0f
                     val maxI = FRAME_SIZE - lag
                     for (i in 0 until maxI) {
-                        rLag += frame[i] * frame[i + lag]
+                        val a = frame[i]
+                        val b = frame[i + lag]
+                        rLag += a * b
+                        normA += a * a
+                        normB += b * b
                     }
-                    if (rLag > maxR) {
-                        maxR = rLag
-                        bestLag = lag
-                    }
+                    val denom = sqrt(normA * normB).coerceAtLeast(1e-8f)
+                    val normCorr = rLag / denom
+                    acf[lag] = normCorr
+                    if (normCorr > maxR) maxR = normCorr
                 }
 
-                if (bestLag > 0 && r0 > 0f && (maxR / r0) > 0.20f) {
-                    val f0 = sampleRate.toFloat() / bestLag
-                    if (f0 in MIN_PITCH_HZ..MAX_PITCH_HZ) {
-                        framePitches.add(f0)
-                        totalVoicedFrames++
+                // Pick the first prominent local peak >= 85% of global max to prevent octave-halving errors
+                if (maxR > 0.25f) {
+                    val peakTarget = maxR * 0.85f
+                    var bestLag = -1
+                    for (lag in (minLag + 1) until maxLag) {
+                        if (acf[lag] >= peakTarget && acf[lag] >= acf[lag - 1] && acf[lag] >= acf[lag + 1]) {
+                            bestLag = lag
+                            break
+                        }
+                    }
+                    if (bestLag > 0) {
+                        // Parabolic interpolation for sub-sample precision
+                        val prev = acf[bestLag - 1]
+                        val curr = acf[bestLag]
+                        val next = acf[bestLag + 1]
+                        val shiftDenom = (2f * (prev - 2f * curr + next))
+                        val refinedLag = if (kotlin.math.abs(shiftDenom) > 1e-6f) {
+                            bestLag + ((prev - next) / shiftDenom).coerceIn(-0.5f, 0.5f)
+                        } else {
+                            bestLag.toFloat()
+                        }
+                        val f0 = safeSampleRate.toFloat() / refinedLag
+                        if (f0 in MIN_PITCH_HZ..MAX_PITCH_HZ) {
+                            framePitches.add(f0)
+                            totalVoicedFrames++
+                            isVoicedFrame = true
+                        }
                     }
                 }
             }
 
-            // --- Power Spectrum & Timbre Feature Extraction ---
             val powerSpectrum = Fft.powerSpectrum(frame)
-            framePowerSpectra.add(powerSpectrum)
 
-            // Centroid
-            val centroid = calculateSpectralCentroid(powerSpectrum, sampleRate)
-            frameCentroids.add(centroid)
+            if (isActiveFrame || frameCount == 1) {
+                frameCentroids.add(calculateSpectralCentroid(powerSpectrum, safeSampleRate))
+                frameFlatnesses.add(calculateSpectralFlatness(powerSpectrum))
+                frameRolloffs.add(calculateSpectralRolloff(powerSpectrum, safeSampleRate))
+                frameMfccs.add(calculateMfcc(powerSpectrum, melFilterbankMfcc))
+            }
 
-            // Flatness
-            val flatness = calculateSpectralFlatness(powerSpectrum)
-            frameFlatnesses.add(flatness)
+            if (isVoicedFrame || (frameCount <= 3 && isActiveFrame)) {
+                val envBands = applyMelFilterbank(powerSpectrum, melFilterbankEnvelope)
+                for (b in 0 until ENVELOPE_BANDS) {
+                    envelopeAccumulator[b] += sqrt(envBands[b].coerceAtLeast(0f))
+                }
+                envelopeFrameCount++
+            }
 
-            // Rolloff
-            val rolloff = calculateSpectralRolloff(powerSpectrum, sampleRate)
-            frameRolloffs.add(rolloff)
-
-            // MFCCs
-            val mfcc = calculateMfcc(powerSpectrum, melFilterbankMfcc)
-            frameMfccs.add(mfcc)
-
-            // Spectrogram Embedding frame accumulator
             val bandEnergies = applyMelFilterbank(powerSpectrum, melFilterbankEmbedding)
             for (b in 0 until EMBEDDING_DIM) {
                 embeddingAccumulator[b] += ln(bandEnergies[b] + 1e-6f)
             }
         }
 
-        // --- Aggregate Pitch Parameters ---
         val pitchHz: Float
         val pitchMinHz: Float
         val pitchMaxHz: Float
@@ -196,7 +219,7 @@ class VoiceAnalysisEngine {
 
         if (framePitches.isNotEmpty()) {
             framePitches.sort()
-            pitchHz = framePitches[framePitches.size / 2] // Median F0
+            pitchHz = framePitches[framePitches.size / 2]
             pitchMinHz = framePitches.first()
             pitchMaxHz = framePitches.last()
 
@@ -204,14 +227,12 @@ class VoiceAnalysisEngine {
             val varSum = framePitches.sumOf { (it - avg).toDouble().pow(2.0) }
             pitchVariance = sqrt(varSum / framePitches.size).toFloat()
         } else {
-            // Default baseline if audio is quiet/unvoiced
             pitchHz = 150.0f
             pitchMinHz = 110.0f
             pitchMaxHz = 220.0f
             pitchVariance = 15.0f
         }
 
-        // --- Aggregate Timbre Features ---
         val avgCentroid = if (frameCentroids.isNotEmpty()) frameCentroids.average().toFloat() else 1800.0f
         val avgFlatness = if (frameFlatnesses.isNotEmpty()) frameFlatnesses.average().toFloat() else 0.15f
         val avgRolloff = if (frameRolloffs.isNotEmpty()) frameRolloffs.average().toFloat() else 3500.0f
@@ -234,7 +255,6 @@ class VoiceAnalysisEngine {
             mfccCoefficients = avgMfccs
         )
 
-        // --- Compute L2-Normalized Spectrogram Embedding ---
         val spectrogramEmbedding = FloatArray(EMBEDDING_DIM)
         val validFrameCount = frameCount.coerceAtLeast(1)
         var l2NormSq = 0.0
@@ -250,6 +270,21 @@ class VoiceAnalysisEngine {
             spectrogramEmbedding[b] /= l2Norm
         }
 
+        // Normalize spectral envelope to unit RMS
+        val spectralEnvelope = FloatArray(ENVELOPE_BANDS)
+        if (envelopeFrameCount > 0) {
+            var envNormSq = 0.0
+            for (b in 0 until ENVELOPE_BANDS) {
+                val avgMag = envelopeAccumulator[b] / envelopeFrameCount
+                spectralEnvelope[b] = avgMag
+                envNormSq += avgMag * avgMag
+            }
+            val envRms = sqrt(envNormSq / ENVELOPE_BANDS).toFloat().coerceAtLeast(1e-6f)
+            for (b in 0 until ENVELOPE_BANDS) {
+                spectralEnvelope[b] /= envRms
+            }
+        }
+
         val profile = VoiceProfile(
             pitchHz = pitchHz,
             pitchMinHz = pitchMinHz,
@@ -257,19 +292,29 @@ class VoiceAnalysisEngine {
             pitchVariance = pitchVariance,
             timbreFeatures = timbreFeatures,
             spectrogramEmbedding = spectrogramEmbedding,
-            sampleRate = sampleRate,
+            sampleRate = safeSampleRate,
             durationMs = totalDurationMs,
-            referenceFileName = referenceFileName
+            referenceFileName = referenceFileName,
+            referenceAudioUri = referenceAudioUri,
+            spectralEnvelope = spectralEnvelope
         )
 
         val endTime = System.currentTimeMillis()
 
         return VoiceAnalysisResult(
             profile = profile,
-            analysisTimeMs = endTime - startTime,
+            analysisTimeMs = (endTime - startTime).coerceAtLeast(1L),
             totalFramesAnalyzed = frameCount,
             voicedFramesCount = totalVoicedFrames
         )
+    }
+
+    /**
+     * Estimates the voiced Mel spectral envelope for a sample buffer (used for voice conversion matching).
+     */
+    fun extractVoicedSpectralEnvelope(samples: FloatArray, sampleRate: Int): FloatArray {
+        val result = analyzePcm(samples, sampleRate)
+        return result.profile.spectralEnvelope
     }
 
     private fun calculateSpectralCentroid(powerSpectrum: FloatArray, sampleRate: Int): Float {
@@ -348,7 +393,7 @@ class VoiceAnalysisEngine {
         return result
     }
 
-    private fun createMelFilterbank(numFilters: Int, numBins: Int, sampleRate: Int): Array<FloatArray> {
+    fun createMelFilterbank(numFilters: Int, numBins: Int, sampleRate: Int): Array<FloatArray> {
         val minMel = hzToMel(50.0f)
         val maxMel = hzToMel(sampleRate / 2.0f)
 
@@ -388,7 +433,6 @@ class VoiceAnalysisEngine {
     private fun melToHz(mel: Float): Float = 700.0f * (10.0f.pow(mel / 2595.0f) - 1.0f)
 
     private fun createSyntheticFallbackAudio(): FloatArray {
-        // Generates 1 second of synthetic speech-like fundamental tone (160 Hz + harmonics)
         val sampleRate = 44100
         val durationSamples = sampleRate
         val samples = FloatArray(durationSamples)

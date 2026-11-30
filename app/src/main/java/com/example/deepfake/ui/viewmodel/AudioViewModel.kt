@@ -21,6 +21,7 @@ import com.example.deepfake.data.recorder.AudioRecorder
 import com.example.deepfake.domain.repository.VoiceRepository
 import com.example.deepfake.domain.repository.VoiceRepositoryImpl
 import com.example.deepfake.ui.state.AudioUiState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -36,14 +38,20 @@ import java.util.Locale
 
 class AudioViewModel(
     application: Application,
-    private val voiceRepository: VoiceRepository = VoiceRepositoryImpl()
+    private val voiceRepository: VoiceRepository
 ) : AndroidViewModel(application) {
+
+    constructor(application: Application) : this(
+        application,
+        VoiceRepositoryImpl(context = application)
+    )
 
     private val _uiState = MutableStateFlow(AudioUiState())
     val uiState: StateFlow<AudioUiState> = _uiState.asStateFlow()
 
     private val audioFileParser = AudioFileParser(application)
     private val audioPlayer: AudioPlayer = AndroidAudioPlayer(application)
+    private val modelManager = (voiceRepository as? VoiceRepositoryImpl)?.modelManager
 
     private var currentRecorder: AudioRecorder? = null
     private var currentRecordingFile: File? = null
@@ -53,6 +61,16 @@ class AudioViewModel(
 
     companion object {
         private const val TAG = "AudioViewModel"
+    }
+
+    init {
+        modelManager?.let { manager ->
+            viewModelScope.launch {
+                manager.modelState.collect { modelState ->
+                    _uiState.update { it.copy(pocketModelState = modelState) }
+                }
+            }
+        }
     }
 
     fun onPermissionStatusChanged(hasMic: Boolean, hasStorage: Boolean) {
@@ -187,7 +205,9 @@ class AudioViewModel(
         stopPlayback()
         viewModelScope.launch {
             try {
-                val importedModel = audioFileParser.parseAudioUri(uri, isRecorded = false)
+                val importedModel = withContext(Dispatchers.IO) {
+                    audioFileParser.parseAudioUri(uri, isRecorded = false)
+                }
 
                 _uiState.update { state ->
                     val filteredHistory = state.audioHistory.filterNot { it.uri == uri }
@@ -218,6 +238,32 @@ class AudioViewModel(
     fun selectActiveFile(file: AudioFileModel) {
         stopPlayback()
         _uiState.update { it.copy(activeAudioFile = file) }
+    }
+
+    fun downloadNeuralCloningModel() {
+        val manager = modelManager ?: return
+        viewModelScope.launch {
+            val result = manager.downloadAndInstallModel()
+            if (result.isSuccess) {
+                _uiState.update {
+                    it.copy(infoMessage = "Neural Voice Cloning model (PocketTTS) is ready for offline use!")
+                }
+            } else {
+                _uiState.update {
+                    it.copy(errorMessage = "Model download failed: ${result.exceptionOrNull()?.message ?: "Network error"}")
+                }
+            }
+        }
+    }
+
+    fun deleteNeuralCloningModel() {
+        val manager = modelManager ?: return
+        viewModelScope.launch {
+            manager.deleteModel()
+            _uiState.update {
+                it.copy(infoMessage = "Neural cloning model deleted.")
+            }
+        }
     }
 
     /**
@@ -275,7 +321,7 @@ class AudioViewModel(
     }
 
     /**
-     * Executes TTS voice synthesis engine asynchronously using Kotlin Coroutines to generate output audio (.wav file).
+     * Executes voice cloning synthesis asynchronously using Kotlin Coroutines to generate output audio (.wav file).
      */
     fun synthesizeVoice(context: Context) {
         val profile = _uiState.value.voiceProfile
@@ -325,7 +371,7 @@ class AudioViewModel(
                         synthesisResult = result,
                         activeAudioFile = result.audioFileModel,
                         audioHistory = newHistory,
-                        infoMessage = "Synthesized cloned voice output: '${result.audioFileModel.fileName}' (${result.audioFileModel.formattedDuration})"
+                        infoMessage = "Synthesized cloned voice (${result.engineUsed}): '${result.audioFileModel.fileName}'"
                     )
                 }
             } catch (e: Exception) {
@@ -477,5 +523,6 @@ class AudioViewModel(
         playbackJob?.cancel()
         currentRecorder?.release()
         audioPlayer.release()
+        modelManager?.release()
     }
 }

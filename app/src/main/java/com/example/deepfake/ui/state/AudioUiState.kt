@@ -7,6 +7,7 @@ import com.example.deepfake.data.model.RecordingState
 import com.example.deepfake.data.model.SynthesisResult
 import com.example.deepfake.data.model.VoiceAnalysisResult
 import com.example.deepfake.data.model.VoiceProfile
+import com.example.deepfake.domain.engine.PocketModelState
 
 data class AudioUiState(
     val recordingState: RecordingState = RecordingState.Idle,
@@ -27,6 +28,7 @@ data class AudioUiState(
     val isSynthesizingVoice: Boolean = false,
     val synthesizedAudioFile: AudioFileModel? = null,
     val synthesisResult: SynthesisResult? = null,
+    val pocketModelState: PocketModelState = PocketModelState.NotDownloaded,
     val errorMessage: String? = null,
     val infoMessage: String? = null
 )

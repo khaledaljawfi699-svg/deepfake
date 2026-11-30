@@ -29,24 +29,53 @@ class AudioFileParser(private val context: Context) {
 
         fun parseWavHeaderFromStream(stream: InputStream): WavHeaderInfo? {
             return try {
-                val header = ByteArray(44)
-                val bytesRead = stream.read(header, 0, 44)
-                if (bytesRead < 44) return null
+                val header = ByteArray(12)
+                if (stream.read(header, 0, 12) < 12) return null
 
                 val riff = String(header, 0, 4)
                 val wave = String(header, 8, 4)
                 if (riff != "RIFF" || wave != "WAVE") return null
 
-                val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+                var numChannels = 0
+                var sampleRate = 0
+                var bitsPerSample = 0
+                var dataSize = -1L
 
-                val numChannels = bb.getShort(22).toInt()
-                val sampleRate = bb.getInt(24)
-                val bitsPerSample = bb.getShort(34).toInt()
+                val chunkHeader = ByteArray(8)
+                while (stream.read(chunkHeader, 0, 8) == 8) {
+                    val chunkId = String(chunkHeader, 0, 4)
+                    val chunkSize = ByteBuffer.wrap(chunkHeader, 4, 4)
+                        .order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
 
-                val subChunk2Size = bb.getInt(40).toLong() and 0xFFFFFFFFL
-                val bytesPerSample = bitsPerSample / 8
-                val durationMs = if (sampleRate > 0 && numChannels > 0 && bytesPerSample > 0) {
-                    (subChunk2Size * 1000L) / (sampleRate * numChannels * bytesPerSample)
+                    when (chunkId) {
+                        "fmt " -> {
+                            val readSize = chunkSize.toInt().coerceAtMost(64)
+                            if (readSize < 16) return null
+                            val fmtData = ByteArray(readSize)
+                            if (stream.read(fmtData, 0, readSize) < 16) return null
+                            val bb = ByteBuffer.wrap(fmtData).order(ByteOrder.LITTLE_ENDIAN)
+                            numChannels = bb.getShort(2).toInt()
+                            sampleRate = bb.getInt(4)
+                            bitsPerSample = bb.getShort(14).toInt()
+                            val remaining = chunkSize - readSize
+                            if (remaining > 0) skipFully(stream, remaining)
+                        }
+                        "data" -> {
+                            dataSize = chunkSize
+                            break
+                        }
+                        else -> {
+                            val paddedSize = if (chunkSize % 2L == 1L) chunkSize + 1L else chunkSize
+                            skipFully(stream, paddedSize)
+                        }
+                    }
+                }
+
+                if (sampleRate <= 0 || numChannels <= 0 || bitsPerSample <= 0) return null
+
+                val bytesPerSample = (bitsPerSample / 8).coerceAtLeast(1)
+                val durationMs = if (dataSize > 0) {
+                    (dataSize * 1000L) / (sampleRate.toLong() * numChannels * bytesPerSample)
                 } else {
                     0L
                 }
@@ -62,12 +91,24 @@ class AudioFileParser(private val context: Context) {
                 null
             }
         }
+
+        private fun skipFully(stream: InputStream, bytesToSkip: Long) {
+            var remaining = bytesToSkip
+            while (remaining > 0) {
+                val skipped = stream.skip(remaining)
+                if (skipped > 0) {
+                    remaining -= skipped
+                } else {
+                    if (stream.read() == -1) break
+                    remaining--
+                }
+            }
+        }
     }
 
     fun parseAudioUri(uri: Uri, isRecorded: Boolean = false): AudioFileModel {
         val resolver = context.contentResolver
 
-        // 1. Get metadata from ContentResolver
         var fileName: String? = null
         var fileSize = 0L
 
@@ -94,6 +135,15 @@ class AudioFileParser(private val context: Context) {
 
         if (fileSize == 0L) {
             try {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0) fileSize = afd.length
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (fileSize == 0L) {
+            try {
                 resolver.openInputStream(uri)?.use { stream ->
                     fileSize = stream.available().toLong()
                 }
@@ -102,17 +152,20 @@ class AudioFileParser(private val context: Context) {
             }
         }
 
-        // 2. Extract metadata using MediaMetadataRetriever
         var durationMs = 0L
         var bitrate: Int? = null
-        var mimeType: String? = null
+        var mimeType: String? = try {
+            resolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
 
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(context, uri)
             durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull()
-            mimeType = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+            mimeType = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) ?: mimeType
         } catch (e: Exception) {
             Log.w(TAG, "MediaMetadataRetriever failed for $uri", e)
         } finally {
@@ -122,9 +175,9 @@ class AudioFileParser(private val context: Context) {
             }
         }
 
-        // 3. Extract sample rate and channels using MediaExtractor
         var sampleRate: Int? = null
         var channels: Int? = null
+        var hasAudioTrack = false
 
         try {
             val extractor = MediaExtractor()
@@ -133,6 +186,8 @@ class AudioFileParser(private val context: Context) {
                 val format = extractor.getTrackFormat(i)
                 val trackMime = format.getString(MediaFormat.KEY_MIME)
                 if (trackMime?.startsWith("audio/") == true) {
+                    hasAudioTrack = true
+                    if (mimeType == null) mimeType = trackMime
                     if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                         sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                     }
@@ -150,29 +205,26 @@ class AudioFileParser(private val context: Context) {
             Log.w(TAG, "MediaExtractor failed for $uri", e)
         }
 
-        // Determine format
         var format = AudioFormatType.fromFileNameOrMime(fileName, mimeType)
 
-        // 4. Fallback: Parse WAV header manually if it's a WAV file or if metadata is incomplete
         if (format == AudioFormatType.WAV || fileName.endsWith(".wav", ignoreCase = true)) {
             format = AudioFormatType.WAV
             val wavInfo = parseWavHeaderFromUri(uri)
             if (wavInfo != null) {
+                hasAudioTrack = true
                 if (durationMs <= 0) durationMs = wavInfo.durationMs
                 if (sampleRate == null || sampleRate == 0) sampleRate = wavInfo.sampleRate
                 if (channels == null || channels == 0) channels = wavInfo.channels
             }
         }
 
-        // Validation for import
         if (!isRecorded) {
-            val isSupported = format == AudioFormatType.WAV ||
-                    format == AudioFormatType.MP3 ||
-                    fileName.endsWith(".wav", ignoreCase = true) ||
-                    fileName.endsWith(".mp3", ignoreCase = true)
+            val isSupported = format != AudioFormatType.UNKNOWN ||
+                hasAudioTrack ||
+                mimeType?.startsWith("audio/") == true
 
             if (!isSupported) {
-                throw AudioParseException("Unsupported file format: '$fileName'. Please select a .wav or .mp3 audio file.")
+                throw AudioParseException("Unsupported file format: '$fileName'. Please select an audio file (.wav, .mp3, .m4a, .aac, .ogg, .flac).")
             }
         }
 

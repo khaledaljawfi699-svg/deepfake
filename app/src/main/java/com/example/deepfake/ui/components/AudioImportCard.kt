@@ -75,7 +75,7 @@ fun AudioImportCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Select and parse .wav or .mp3 audio files from device storage",
+                text = "Select .wav, .mp3, .m4a, .aac, .ogg, or .flac audio files from device storage",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -101,7 +101,7 @@ fun AudioImportCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Browse Audio Files (.wav, .mp3)",
+                    text = "Browse Audio Files",
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 15.sp
                 )

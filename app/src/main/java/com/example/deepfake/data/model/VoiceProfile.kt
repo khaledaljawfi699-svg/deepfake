@@ -11,7 +11,9 @@ data class VoiceProfile(
     val spectrogramEmbedding: FloatArray,
     val sampleRate: Int = 44100,
     val durationMs: Long = 0L,
-    val referenceFileName: String? = null
+    val referenceFileName: String? = null,
+    val referenceAudioUri: String? = null,
+    val spectralEnvelope: FloatArray = FloatArray(0)
 ) {
     val formattedPitch: String
         get() = String.format(Locale.US, "%.1f Hz", pitchHz)
@@ -32,6 +34,8 @@ data class VoiceProfile(
         if (sampleRate != other.sampleRate) return false
         if (durationMs != other.durationMs) return false
         if (referenceFileName != other.referenceFileName) return false
+        if (referenceAudioUri != other.referenceAudioUri) return false
+        if (!spectralEnvelope.contentEquals(other.spectralEnvelope)) return false
         return true
     }
 
@@ -45,6 +49,8 @@ data class VoiceProfile(
         result = 31 * result + sampleRate
         result = 31 * result + durationMs.hashCode()
         result = 31 * result + (referenceFileName?.hashCode() ?: 0)
+        result = 31 * result + (referenceAudioUri?.hashCode() ?: 0)
+        result = 31 * result + spectralEnvelope.contentHashCode()
         return result
     }
 }

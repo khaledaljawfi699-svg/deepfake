@@ -16,7 +16,6 @@ object Fft {
         val real = FloatArray(n)
         val imag = FloatArray(n)
 
-        // Apply Hann window and copy samples
         for (i in 0 until n) {
             val sample = if (i < samples.size) samples[i] else 0f
             val hann = 0.5f * (1f - cos(2f * PI.toFloat() * i / (n - 1)))
@@ -41,7 +40,6 @@ object Fft {
         val n = real.size
         if (n <= 1) return
 
-        // Bit reversal permutation
         var j = 0
         for (i in 0 until n - 1) {
             if (i < j) {
@@ -60,7 +58,6 @@ object Fft {
             j += k
         }
 
-        // Cooley-Tukey calculation
         var len = 2
         while (len <= n) {
             val halfLen = len shr 1
@@ -95,6 +92,26 @@ object Fft {
     }
 
     /**
+     * In-place Inverse Fast Fourier Transform (IFFT).
+     */
+    fun ifft(real: FloatArray, imag: FloatArray) {
+        val n = real.size
+        if (n <= 1) return
+
+        for (i in 0 until n) {
+            imag[i] = -imag[i]
+        }
+
+        fft(real, imag)
+
+        val invN = 1.0f / n
+        for (i in 0 until n) {
+            real[i] *= invN
+            imag[i] = -imag[i] * invN
+        }
+    }
+
+    /**
      * Type-II Discrete Cosine Transform (DCT-II) used for MFCC calculation.
      */
     fun dctType2(input: FloatArray, numCoeffs: Int): FloatArray {
@@ -112,7 +129,7 @@ object Fft {
         return result
     }
 
-    private fun nextPowerOfTwo(n: Int): Int {
+    fun nextPowerOfTwo(n: Int): Int {
         var v = n
         v--
         v = v or (v shr 1)

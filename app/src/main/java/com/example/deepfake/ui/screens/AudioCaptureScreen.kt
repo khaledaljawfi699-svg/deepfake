@@ -187,6 +187,7 @@ fun AudioCaptureScreen(
                 isSynthesizing = uiState.isSynthesizingVoice,
                 synthesizedAudioFile = uiState.synthesizedAudioFile,
                 synthesisResult = uiState.synthesisResult,
+                pocketModelState = uiState.pocketModelState,
                 onTextChange = { text -> viewModel.updateTtsText(text) },
                 onSpeechRateChange = { rate -> viewModel.updateTtsSpeechRate(rate) },
                 onPitchModifierChange = { modifier -> viewModel.updateTtsPitchModifier(modifier) },
@@ -196,7 +197,9 @@ fun AudioCaptureScreen(
                         viewModel.selectActiveFile(file)
                         viewModel.playActiveFile()
                     }
-                }
+                },
+                onDownloadNeuralModel = { viewModel.downloadNeuralCloningModel() },
+                onDeleteNeuralModel = { viewModel.deleteNeuralCloningModel() }
             )
 
             // Library / History List
